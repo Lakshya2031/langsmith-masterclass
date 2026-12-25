@@ -1,26 +1,93 @@
-# pip install -U langchain langchain-openai langchain-community faiss-cpu pypdf python-dotenv langsmith
+# pip install -U langchain langchain-google-genai langchain-community faiss-cpu pypdf python-dotenv langsmith requests
 
 import os
 import json
 import hashlib
+import requests
+import time
 from pathlib import Path
 from dotenv import load_dotenv
 
 from langsmith import traceable
 
 from langchain_community.document_loaders import PyPDFLoader
-from langchain.text_splitter import RecursiveCharacterTextSplitter
-from langchain_openai import OpenAIEmbeddings, ChatOpenAI
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_community.vectorstores import FAISS
+from langchain_core.embeddings import Embeddings
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import RunnableParallel, RunnablePassthrough, RunnableLambda
 from langchain_core.output_parsers import StrOutputParser
 
 load_dotenv()
+os.environ['LANGSMITH_PROJECT'] = 'PROJECT-2'
 
-PDF_PATH = "islr.pdf"  # change to your file
-INDEX_ROOT = Path(".indices")
+PDF_PATH = str(Path(__file__).resolve().parent / "islr.pdf")
+INDEX_ROOT = Path(__file__).resolve().parent / ".indices"
 INDEX_ROOT.mkdir(exist_ok=True)
+
+
+class JinaV5Embeddings(Embeddings):
+    api_url = "https://api.jina.ai/v1/embeddings"
+    default_model = "jina-embeddings-v5-text-small"
+    batch_size = 32
+
+    def __init__(self, api_key: str, model_name: str = default_model):
+        self.model_name = model_name
+        self.session = requests.Session()
+        self.session.headers.update({"Authorization": f"Bearer {api_key}"})
+
+    def _embed(self, texts: list[str], task: str) -> list[list[float]]:
+        embeddings = []
+        for start in range(0, len(texts), self.batch_size):
+            payload = {
+                "model": self.model_name,
+                "task": task,
+                "input": texts[start:start + self.batch_size],
+            }
+            for attempt in range(3):
+                response = self.session.post(
+                    self.api_url,
+                    json=payload,
+                    timeout=60,
+                )
+                if (
+                    response.status_code != 429
+                    or "RATE_TOKEN_LIMIT_EXCEEDED" not in response.text
+                    or attempt == 2
+                ):
+                    break
+                print("Jina token rate limit reached; retrying in 60 seconds.")
+                time.sleep(60)
+            if response.status_code == 429:
+                retry_after = response.headers.get("Retry-After")
+                details = f" Jina response: {response.text}"
+                if retry_after:
+                    details += f" Retry after {retry_after} seconds."
+                raise requests.HTTPError(
+                    f"Jina API rate limit or quota error (HTTP 429).{details}",
+                    response=response,
+                )
+            response.raise_for_status()
+            data = response.json()["data"]
+            embeddings.extend(
+                item["embedding"] for item in sorted(data, key=lambda item: item["index"])
+            )
+        return embeddings
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return self._embed(texts, "retrieval.passage")
+
+    def embed_query(self, text: str) -> list[float]:
+        return self._embed([text], "retrieval.query")[0]
+
+
+def create_embeddings(embed_model_name: str) -> JinaV5Embeddings:
+    api_key = os.getenv("JINA_API_KEY")
+    if not api_key:
+        raise ValueError("Set JINA_API_KEY in your .env file to use Jina embeddings.")
+    return JinaV5Embeddings(api_key, model_name=embed_model_name)
+
 
 # ----------------- helpers (traced) -----------------
 @traceable(name="load_pdf")
@@ -36,7 +103,7 @@ def split_documents(docs, chunk_size=1000, chunk_overlap=150):
 
 @traceable(name="build_vectorstore")
 def build_vectorstore(splits, embed_model_name: str):
-    emb = OpenAIEmbeddings(model=embed_model_name)
+    emb = create_embeddings(embed_model_name)
     return FAISS.from_documents(splits, emb)
 
 # ----------------- cache key / fingerprint -----------------
@@ -61,7 +128,7 @@ def _index_key(pdf_path: str, chunk_size: int, chunk_overlap: int, embed_model_n
 # ----------------- explicitly traced load/build runs -----------------
 @traceable(name="load_index", tags=["index"])
 def load_index_run(index_dir: Path, embed_model_name: str):
-    emb = OpenAIEmbeddings(model=embed_model_name)
+    emb = create_embeddings(embed_model_name)
     return FAISS.load_local(
         str(index_dir),
         emb,
@@ -88,7 +155,7 @@ def load_or_build_index(
     pdf_path: str,
     chunk_size: int = 1000,
     chunk_overlap: int = 150,
-    embed_model_name: str = "text-embedding-3-small",
+    embed_model_name: str = JinaV5Embeddings.default_model,
     force_rebuild: bool = False,
 ):
     key = _index_key(pdf_path, chunk_size, chunk_overlap, embed_model_name)
@@ -100,7 +167,7 @@ def load_or_build_index(
         return build_index_run(pdf_path, index_dir, chunk_size, chunk_overlap, embed_model_name)
 
 # ----------------- model, prompt, and pipeline -----------------
-llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
+llm = ChatGoogleGenerativeAI(model="gemini-3.5-flash-lite", temperature=0)
 
 prompt = ChatPromptTemplate.from_messages([
     ("system", "Answer ONLY from the provided context. If not found, say you don't know."),
@@ -111,7 +178,7 @@ def format_docs(docs):
     return "\n\n".join(d.page_content for d in docs)
 
 @traceable(name="setup_pipeline", tags=["setup"])
-def setup_pipeline(pdf_path: str, chunk_size=1000, chunk_overlap=150, embed_model_name="text-embedding-3-small", force_rebuild=False):
+def setup_pipeline(pdf_path: str, chunk_size=1000, chunk_overlap=150, embed_model_name=JinaV5Embeddings.default_model, force_rebuild=False):
     return load_or_build_index(
         pdf_path=pdf_path,
         chunk_size=chunk_size,
@@ -126,7 +193,7 @@ def setup_pipeline_and_query(
     question: str,
     chunk_size: int = 1000,
     chunk_overlap: int = 150,
-    embed_model_name: str = "text-embedding-3-small",
+    embed_model_name: str = JinaV5Embeddings.default_model,
     force_rebuild: bool = False,
 ):
     vectorstore = setup_pipeline(pdf_path, chunk_size, chunk_overlap, embed_model_name, force_rebuild)
