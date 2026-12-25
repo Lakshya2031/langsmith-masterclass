@@ -1,36 +1,52 @@
-from langchain_google_genai import ChatGoogleGenerativeAI
+# pip install -U langchain langchain-google-genai langchain-community langchain-huggingface sentence-transformers faiss-cpu pypdf python-dotenv
+import os
 from dotenv import load_dotenv
-from langchain_core.prompts import PromptTemplate
+from langchain_community.document_loaders import PyPDFLoader
+from langchain_community.vectorstores import FAISS
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import RunnableParallel, RunnablePassthrough, RunnableLambda
 from langchain_core.output_parsers import StrOutputParser
-import os 
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 
+load_dotenv()  # expects GOOGLE_API_KEY in .env
+os.environ['LANGSMITH_PROJECT'] = 'PROJECT-2'
 
-os.environ['LANGSMITH_PROJECT'] = 'Sequential Project'
+PDF_PATH = "islr.pdf"  # <-- change to your PDF filename
 
-load_dotenv()
+# 1) Load PDF
+loader = PyPDFLoader(PDF_PATH)
+docs = loader.load()  # one Document per page
 
-prompt1 = PromptTemplate(
-    template='Generate a detailed report on {topic}',
-    input_variables=['topic']
-)
+# 2) Chunk
+splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=150)
+splits = splitter.split_documents(docs)
 
-prompt2 = PromptTemplate(
-    template='Generate a 5 pointer summary from the following text \n {text}',
-    input_variables=['text']
-)
+# 3) Embed + index
+emb = HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
+vs = FAISS.from_documents(splits, emb)
+retriever = vs.as_retriever(search_type="similarity", search_kwargs={"k": 4})
 
-model = ChatGoogleGenerativeAI(model="gemini-3.5-flash-lite")
+# 4) Prompt
+prompt = ChatPromptTemplate.from_messages([
+    ("system", "Answer ONLY from the provided context. If not found, say you don't know."),
+    ("human", "Question: {question}\n\nContext:\n{context}")
+])
 
-parser = StrOutputParser()
+# 5) Chain
+llm = ChatGoogleGenerativeAI(model="gemini-3.5-flash-lite", temperature=0)
+def format_docs(docs): return "\n\n".join(d.page_content for d in docs)
 
-chain = prompt1 | model | parser | prompt2 | model | parser
+parallel = RunnableParallel({
+    "context": retriever | RunnableLambda(format_docs),
+    "question": RunnablePassthrough()
+})
 
-config = {
-    'run_name' : 'sequential chain',
-    'tags' : ['llm_app', 'report generation', 'summarization'],
-    'metadata' : {'model1' : 'gpt-4o-mini', 'model1_temp' : 0.7, 'parser' : 'stroutputparser'}
-}
+chain = parallel | prompt | llm | StrOutputParser()
 
-result = chain.invoke({'topic': 'AI in India'}, config = config)
-
-print(result)
+# 6) Ask questions
+print("PDF RAG ready. Ask a question (or Ctrl+C to exit).")
+q = input("\nQ: ")
+ans = chain.invoke(q.strip())
+print("\nA:", ans)
